@@ -160,18 +160,27 @@ WIKIPER_SCHEMA = pa.schema([
     pa.field("dod", pa.string()),
     pa.field("dod_precision", pa.int32()),
     # Country signals
-    pa.field("citizenship_cc", pa.string()),    # JSON list
+    # The five multi-valued cc columns are REAL LIST types as of the 2026-08-31
+    # re-extract. They were previously JSON-in-a-VARCHAR, which silently broke
+    # every `<>` comparison against the scalar cc columns below: `'US' <> '["US"]'`
+    # is true, so "citizenship differs from birthplace" matched every row with both
+    # populated and reported 2,718,582 migrants where there are 203,142.
+    pa.field("citizenship_cc", pa.list_(pa.string())),
     pa.field("birthplace_qid", pa.string()),
-    pa.field("birthplace_cc", pa.string()),
+    pa.field("birthplace_cc", pa.string()),         # scalar
     pa.field("deathplace_qid", pa.string()),
-    pa.field("deathplace_cc", pa.string()),
+    pa.field("deathplace_cc", pa.string()),         # scalar
     pa.field("residence_qids", pa.string()),    # JSON list
-    pa.field("residence_cc", pa.string()),      # JSON list
+    pa.field("residence_cc", pa.list_(pa.string())),
     pa.field("work_location_qids", pa.string()),
-    pa.field("work_location_cc", pa.string()),
-    pa.field("education_cc", pa.string()),      # JSON list
-    pa.field("employer_cc", pa.string()),       # JSON list
-    pa.field("native_language_cc", pa.string()),
+    pa.field("work_location_cc", pa.list_(pa.string())),
+    pa.field("education_cc", pa.list_(pa.string())),
+    pa.field("employer_cc", pa.list_(pa.string())),
+    pa.field("native_language_cc", pa.string()),    # scalar
+    # P172 ethnic group. The only RECORDED ethnicity signal in any of the five
+    # compatriots-v2 sources; without it every ethnicity claim in that graph is
+    # name-inferred, which is the weakness v2 exists to address.
+    pa.field("ethnic_group_qids", pa.list_(pa.string())),
     pa.field("cc_primary", pa.string()),
     pa.field("cc_confidence", pa.float32()),
     # Career
@@ -723,6 +732,12 @@ def _extract_person_rich(entity):
     }) or None
     d['employers'] = _extract_with_qualifiers(entity, 'P108', {'P580': 'start', 'P582': 'end'}) or None
 
+    # Ethnic group (P172) — recorded, self/community-declared, and multi-valued.
+    # Kept as QIDs rather than resolved to a cc: an ethnic group is deliberately
+    # NOT a country (Kurdish, Ashkenazi, Roma have no single cc), and collapsing
+    # it to one would rebuild the very locational assumption it exists to escape.
+    d['ethnic_group_qids'] = _qid_list(entity, 'P172') or None
+
     # Family
     d['father_qid'] = _qid_first(entity, 'P22')
     d['mother_qid'] = _qid_first(entity, 'P25')
@@ -898,6 +913,8 @@ def _write_entity_batch(rows, batch_num, output_dir, prefix, schema):
     return table.num_rows
 
 
+_WIKIPER_LIST_FIELDS = {f.name for f in WIKIPER_SCHEMA
+                        if pa.types.is_list(f.type)}
 _WIKIPER_INT32_FIELDS = {f.name for f in WIKIPER_SCHEMA if f.type == pa.int32()}
 _WIKIPER_FLOAT32_FIELDS = {f.name for f in WIKIPER_SCHEMA if f.type == pa.float32()}
 
@@ -912,6 +929,9 @@ def _write_person_batch(rows, batch_num, output_dir):
             val = row.get(fname)
             if val is None:
                 cols[fname].append(None)
+            elif fname in _WIKIPER_LIST_FIELDS:
+                # Real list columns: pass through as a Python list, never orjson.
+                cols[fname].append(_as_list(val))
             elif fname in _WIKIPER_INT32_FIELDS:
                 cols[fname].append(int(val) if val is not None else None)
             elif fname in _WIKIPER_FLOAT32_FIELDS:
@@ -1143,7 +1163,11 @@ def run_stage1(input_file, output_dir, num_processes, batch_read_bytes=500_000_0
 # CC signal weights for cc_primary aggregation
 _CC_WEIGHTS = {
     'citizenship': 5, 'birthplace': 3, 'deathplace': 2, 'residence': 1.5,
-    'work_location': 1, 'education': 1, 'employer': 1, 'native_language': 2,
+    'work_location': 1, 'education': 1, 'employer': 1,
+    # 'native_language': 2 -- REMOVED. It fed cc_primary from a field that resolved
+    # every language to the alphabetically-first country speaking it. Contained but
+    # real: 9,609 rows had cc_primary == native_language_cc, 406 of them contradicted
+    # a recorded birthplace. Citizenship and birthplace outweighed it elsewhere.
 }
 
 
@@ -1153,7 +1177,31 @@ def run_stage1_5(output_dir):
     logger.info('Stage 1.5: Building QID→CC lookups and enriching person parquet...')
 
     # --- Phase A: Build QID→CC from wikinelma loc/org rows ---
-    loc_qid2cc = dict(q2cc)  # seed with existing country QID→CC
+    # Seed the place QID -> CC map from wikiloc, which already carries a resolved
+    # `country_cc` (12,054,705 of 12,108,213 rows = 99.6%).
+    #
+    # Why this is here: `q2cc` (wiki_location.py) is a hardcoded map of ~250 COUNTRY
+    # QIDs, augmented at import from `wiki_loc.jsonl.gz` -- a PLACE QID -> country map
+    # that no longer exists on this box ("missing q2cc" at import). Without it, a
+    # birthplace could only resolve if wikinelma happened to carry a country/admin chain
+    # for it, and birthplace_cc resolution fell from 3,733,969/3,784,243 = 98.7% in the
+    # March extract to 2,386,613/3,784,302 = 63.1% in the June one. That regression sat
+    # unnoticed in /data/wikidata/wikiper_*.parquet for ~3 months and cost ~55,000
+    # detectable migrants (203,142 -> 148,280 on the birth != citizenship rule).
+    #
+    # wikiloc holds the same information the missing file did, already resolved, so it
+    # is used directly instead of being reconstructed.
+    loc_qid2cc = dict(q2cc)  # seed with the hardcoded country QID→CC
+    _loc_files = sorted(glob_mod.glob(os.path.join(output_dir, 'wikiloc_*.parquet')))
+    _seeded = 0
+    for _fp in _loc_files:
+        _tb = pq.read_table(_fp, columns=['wiki_id', 'country_cc'])
+        for _wid, _cc in zip(_tb.column('wiki_id').to_pylist(),
+                             _tb.column('country_cc').to_pylist()):
+            if _cc and _wid not in loc_qid2cc:
+                loc_qid2cc[_wid] = 'GB' if _cc == 'UK' else _cc
+                _seeded += 1
+    logger.info(f'  Phase A: seeded {_seeded:,} place QID→CC from {len(_loc_files)} wikiloc files')
     org_qid2cc = {}
 
     nelma_files = sorted(glob_mod.glob(os.path.join(output_dir, 'wikinelma_*.parquet')))
@@ -1200,22 +1248,33 @@ def run_stage1_5(output_dir):
 
     logger.info(f'  Phase A done: {len(loc_qid2cc)} loc QID→CC, {len(org_qid2cc)} org QID→CC')
 
-    # --- Build lang QID → CC reverse lookup from CC2LANG ---
-    lang2cc_map = {}  # lang_code → most likely CC
-    for cc_code, lang_info in cc2lang.items():
-        for lang in lang_info.get('main', []):
-            if lang not in lang2cc_map:
-                lang2cc_map[lang] = cc_code
-
-    # QID→lang mapping via iso2w (iso2w maps QID→wiki_lang_code)
-    def _resolve_lang_cc(qid):
-        """Resolve a language QID to a CC via iso2w → lang → CC2LANG."""
-        lang_code = iso2w.get(qid)
-        if lang_code:
-            return lang2cc_map.get(lang_code[:2])
+    # native_language_cc is NOT resolved any more. The old reverse lookup walked a
+    # cc-keyed dict and kept the FIRST country claiming each language ("most likely
+    # CC" in name only), so every language collapsed to the alphabetically-first
+    # country that speaks it: English→AS, German→AT, Portuguese→AO, Spanish→AR,
+    # French/Dutch→BE, Russian→BY, Korean→KP, Italian→VA, Serbo-Croatian→BA.
+    # Measured 2026-08-31 on the shipped parquets: 10 distinct values over 205,308
+    # rows, agreeing with a known birthplace 4,704/156,032 = 3.0% of the time.
+    #
+    # A language is not a country and the mapping is not recoverable by picking a
+    # better single answer -- so keep `native_language_qids`, which is correct, and
+    # let the consumer decide. Same principle as ethnic_group_qids (P172).
+    def _resolve_lang_cc(qid):  # noqa: ARG001 - retained so callers stay valid
         return None
 
     # Combined lookup for education/employer QIDs
+    # Places must resolve through BOTH maps, not just loc_qid2cc.
+    #
+    # wikinelma types a city as `org`, not `loc` -- a municipality is, formally, an
+    # administrative organisation -- so every major world city lands in org_qid2cc and a
+    # birthplace resolved only against loc_qid2cc silently fails. Measured 2026-08-31:
+    # 65,953 birthplace QIDs were unresolvable, 60,040 of them typed `org`, and the top of
+    # that list is Q1085 Prague (32,418 persons), Q1741 Vienna (29,511), Q64 Berlin
+    # (28,760), Q90 Paris (27,812), Q1490 Tokyo (22,377), Q84 London (20,709), Q220 Rome,
+    # Q1492 Barcelona. Only 92 of the 65,953 appear in wikiloc at all.
+    #
+    # The combined map already existed for education/employer; birthplace, deathplace,
+    # residence and work_location were simply never switched over to it.
     combined_qid2cc = {**loc_qid2cc, **org_qid2cc}
 
     # --- Phase B: Enrich wikiper files ---
@@ -1237,26 +1296,26 @@ def run_stage1_5(output_dir):
             # Birthplace CC
             bp_qid = row.get('birthplace_qid')
             if bp_qid and not row.get('birthplace_cc'):
-                row['birthplace_cc'] = loc_qid2cc.get(bp_qid)
+                row['birthplace_cc'] = combined_qid2cc.get(bp_qid)
 
             # Deathplace CC
             dp_qid = row.get('deathplace_qid')
             if dp_qid and not row.get('deathplace_cc'):
-                row['deathplace_cc'] = loc_qid2cc.get(dp_qid)
+                row['deathplace_cc'] = combined_qid2cc.get(dp_qid)
 
             # Residence CCs
             res_qids = _as_list(row.get('residence_qids'))
             if res_qids:
-                res_ccs = [loc_qid2cc.get(q) for q in res_qids]
+                res_ccs = [combined_qid2cc.get(q) for q in res_qids]
                 res_ccs = [c for c in res_ccs if c]
-                row['residence_cc'] = orjson.dumps(res_ccs).decode() if res_ccs else None
+                row['residence_cc'] = list(dict.fromkeys(res_ccs)) or None
 
             # Work location CCs
             wl_qids = _as_list(row.get('work_location_qids'))
             if wl_qids:
-                wl_ccs = [loc_qid2cc.get(q) for q in wl_qids]
+                wl_ccs = [combined_qid2cc.get(q) for q in wl_qids]
                 wl_ccs = [c for c in wl_ccs if c]
-                row['work_location_cc'] = orjson.dumps(wl_ccs).decode() if wl_ccs else None
+                row['work_location_cc'] = list(dict.fromkeys(wl_ccs)) or None
 
             # Education CCs
             edu_entries = _as_list(row.get('education'))
@@ -1268,7 +1327,7 @@ def run_stage1_5(output_dir):
                         cc = combined_qid2cc.get(qid)
                         if cc and cc not in edu_ccs:
                             edu_ccs.append(cc)
-                row['education_cc'] = orjson.dumps(edu_ccs).decode() if edu_ccs else None
+                row['education_cc'] = list(dict.fromkeys(edu_ccs)) or None
 
             # Employer CCs
             emp_entries = _as_list(row.get('employers'))
@@ -1280,7 +1339,7 @@ def run_stage1_5(output_dir):
                         cc = combined_qid2cc.get(qid)
                         if cc and cc not in emp_ccs:
                             emp_ccs.append(cc)
-                row['employer_cc'] = orjson.dumps(emp_ccs).decode() if emp_ccs else None
+                row['employer_cc'] = list(dict.fromkeys(emp_ccs)) or None
 
             # Native language CC
             nl_qids = _as_list(row.get('native_language_qids'))
