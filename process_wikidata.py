@@ -1009,7 +1009,13 @@ def run_stage1(input_file, output_dir, num_processes, batch_read_bytes=500_000_0
     global _fob
     _fob = open(os.path.join(output_dir, 'wikidata_bad.txt'), 'w')
 
-    compressed = input_file.endswith('.gz')
+    # Sniff the gzip magic rather than trusting the suffix. A dump saved as
+    # `latest-all.json.gz.new` (which is how the downloader stages it) does not end
+    # in `.gz`, so a suffix test opens the compressed bytes as text and every line
+    # fails to parse -- 113,981,780 "JSON parse error" warnings and no output. The
+    # file on disk knows what it is; ask it.
+    with open(input_file, 'rb') as _probe:
+        compressed = _probe.read(2) == b'\x1f\x8b'
     if compressed:
         # Use pigz subprocess to avoid Python 3.13 gzip large-read issues
         import subprocess as _sp
