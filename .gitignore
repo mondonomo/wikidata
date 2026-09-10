@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+venv/
+
+# Logs
+*.log
+
+# Generated label index (multi-GB, rebuilt by process_wikidata.py --stage 3)
+data/*.npy
+data/*.npz
+data/*.marisa
+data/*.trie
+data/label_index_meta.json
+data/label4sparse.json
+
+# Retired index snapshots
+data_index_retired_*/
+
+# Intermediate pipeline artifacts
+*.pickle
+wikil.jsonl.gz

@@ -3,8 +3,6 @@ from typing import Optional, Dict, DefaultDict, Set, List, Tuple
 from collections import defaultdict
 import unicodedata
 import numpy as np
-import sys
-sys.path.insert(0, '/projekti/mondoAPI')
 
 Spans = Dict[str, List[Tuple[int, int]]]
 
@@ -30,18 +28,6 @@ SPECIAL_LOWERCASE = {
 }
 
 type2id = {'per': 1, 'org': 2, 'loc': 3, 'oth': 4}
-
-# tag, is beginning
-tag_to_char = {('unknown', True): '0',
-                 ('fn', True): '1', ('fn', False): '2', ('ln', True): '3', ('ln', False): '4',
-                 ('title', True): '5', ('title', False): '6', ('pat', True): '7', ('pat', False): '8',
-                 ('other', True): '9', ('other', False): 'A',
-                 ('loc', True): 'B', ('loc', False): 'C',
-                 ('org', True): 'D', ('org', False): 'E',
-               # TODO distinction between unrecognized and other
-               }
-
-tag_set = {k for k, v in tag_to_char}
 
 def normalize_string(s: str) -> str:
     """Normalize string while preserving Unicode characters"""

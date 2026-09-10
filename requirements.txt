@@ -1,0 +1,9 @@
+pyarrow
+tqdm
+orjson
+scipy
+numpy
+marisa-trie
+psutil
+requests
+langcodes

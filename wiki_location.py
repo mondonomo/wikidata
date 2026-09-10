@@ -2,7 +2,7 @@ import json
 import gzip
 import logging
 
-WIKI_DIR = '/backup/wikidata'
+from config import BASE_DIR as WIKI_DIR
 
 
 # wikipedia to cc
